@@ -5,7 +5,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -19,7 +19,7 @@ use crate::{
         AppSettings, NodeTrafficConnection, NodeTrafficHistoryEntry, NodeTrafficPanel,
         NodeTrafficSnapshot, PortConnection, PortTrafficEntry, PortTrafficReport,
     },
-    settings,
+    runtime_paths, settings,
     state::AppState,
 };
 
@@ -132,6 +132,7 @@ pub fn analyze_port_traffic(
 struct PortTrafficSampleState {
     sampled_at: Option<Instant>,
     previous_by_id: HashMap<String, (u64, u64)>,
+    latest: Option<PortTrafficReport>,
 }
 
 /// Adds per-second rates to mihomo's cumulative connection counters. Mihomo's
@@ -158,6 +159,7 @@ impl PortTrafficSampler {
         if !running {
             state.sampled_at = None;
             state.previous_by_id.clear();
+            state.latest = None;
             return report;
         }
 
@@ -208,20 +210,38 @@ impl PortTrafficSampler {
             }
         }
 
+        state.latest = Some(report.clone());
         state.sampled_at = Some(now);
         state.previous_by_id = next_previous;
         report
     }
+
+    pub fn latest(&self) -> Option<PortTrafficReport> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .latest
+            .clone()
+    }
+
+    pub fn reset(&self) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.sampled_at = None;
+        state.previous_by_id.clear();
+        state.latest = None;
+    }
 }
 
-/// Fetch the connections payload once and aggregate it per port.
-pub fn fetch_port_traffic(
-    settings: &AppSettings,
-    controller_port: u16,
-    controller_secret: &str,
-) -> Result<PortTrafficReport> {
-    let payload = fetch_port_traffic_payload(controller_port, controller_secret)?;
-    Ok(analyze_port_traffic(settings, &payload, true))
+pub fn unavailable_port_traffic_report(message: &str) -> PortTrafficReport {
+    PortTrafficReport {
+        running: false,
+        sampled_at: Local::now().to_rfc3339(),
+        message: message.to_string(),
+        ..PortTrafficReport::default()
+    }
 }
 
 pub fn fetch_port_traffic_payload(
@@ -238,6 +258,38 @@ pub fn fetch_port_traffic_payload(
 
 const TRAFFIC_HISTORY_LIMIT: usize = 200;
 const TRAFFIC_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const TRAFFIC_POLL_HIDDEN_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct SettingsCache {
+    modified: Option<SystemTime>,
+    len: u64,
+    settings: Option<AppSettings>,
+}
+
+impl SettingsCache {
+    /// Reload settings only when the file metadata changes, instead of parsing
+    /// the whole settings file on every traffic sample.
+    fn load(&mut self) -> Option<&AppSettings> {
+        let path = runtime_paths::settings_path().ok()?;
+        let meta = std::fs::metadata(&path).ok()?;
+        let modified = meta.modified().ok();
+        let len = meta.len();
+        if self.settings.is_some() && self.modified == modified && self.len == len {
+            return self.settings.as_ref();
+        }
+
+        let loaded = match settings::load_settings() {
+            Ok(loaded) => loaded,
+            Err(_) => return self.settings.as_ref(),
+        };
+        let after = std::fs::metadata(&path).ok();
+        self.modified = after.as_ref().and_then(|meta| meta.modified().ok());
+        self.len = after.map(|meta| meta.len()).unwrap_or(0);
+        self.settings = Some(loaded);
+        self.settings.as_ref()
+    }
+}
 
 fn value_to_u64(value: Option<&Value>) -> Option<u64> {
     match value {
@@ -545,6 +597,7 @@ struct CachedNodeTraffic {
 struct TrafficMonitorInner {
     cache: Mutex<HashMap<String, CachedNodeTraffic>>,
     started: AtomicBool,
+    was_running: AtomicBool,
 }
 
 #[derive(Clone, Default)]
@@ -566,12 +619,13 @@ impl TrafficMonitor {
                 .timeout(Duration::from_secs(5))
                 .build()
                 .ok();
+            let mut settings_cache = SettingsCache::default();
 
             loop {
                 if let Some(client) = client.as_ref() {
-                    monitor.collect_once(&app_handle, client);
+                    monitor.collect_once(&app_handle, client, &mut settings_cache);
                 }
-                thread::sleep(TRAFFIC_POLL_INTERVAL);
+                thread::sleep(monitor.poll_interval(&app_handle));
             }
         });
     }
@@ -585,37 +639,74 @@ impl TrafficMonitor {
             .map(|cached| cached.panel.clone())
     }
 
-    fn collect_once<R: Runtime>(&self, app: &AppHandle<R>, client: &Client) {
-        let settings_data = match settings::load_settings() {
-            Ok(settings_data) => settings_data,
-            Err(_) => return,
+    fn poll_interval<R: Runtime>(&self, app: &AppHandle<R>) -> Duration {
+        if let Some(window) = app.get_webview_window("main") {
+            let visible = window.is_visible().unwrap_or(true);
+            let minimized = window.is_minimized().unwrap_or(false);
+            if !visible || minimized {
+                return TRAFFIC_POLL_HIDDEN_INTERVAL;
+            }
+        }
+        TRAFFIC_POLL_INTERVAL
+    }
+
+    fn mark_stopped<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        settings_cache: &mut SettingsCache,
+    ) {
+        let state = app.state::<AppState>();
+        if let Some(settings_data) = settings_cache.load() {
+            let active_keys = active_targets(settings_data)
+                .iter()
+                .map(|(sub_id, node_index)| node_key(sub_id, *node_index))
+                .collect::<BTreeSet<_>>();
+            self.mark_inactive(&active_keys, "mihomo 未运行");
+        }
+        state.port_traffic.reset();
+    }
+
+    fn collect_once<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        client: &Client,
+        settings_cache: &mut SettingsCache,
+    ) {
+        let state = app.state::<AppState>();
+        if !state.runner.is_running() {
+            if self.inner.was_running.swap(false, Ordering::SeqCst) {
+                self.mark_stopped(app, settings_cache);
+            }
+            return;
+        }
+        self.inner.was_running.store(true, Ordering::SeqCst);
+
+        let Some((controller_port, controller_secret)) = state.runner.controller_access() else {
+            self.inner.was_running.store(false, Ordering::SeqCst);
+            self.mark_stopped(app, settings_cache);
+            return;
+        };
+        let settings_data = match settings_cache.load() {
+            Some(settings_data) => settings_data,
+            None => return,
         };
 
-        let active_keys = active_targets(&settings_data)
+        let active_keys = active_targets(settings_data)
             .iter()
             .map(|(sub_id, node_index)| node_key(sub_id, *node_index))
             .collect::<BTreeSet<_>>();
-
-        let state = app.state::<AppState>();
-        if !state.runner.is_running() {
-            self.mark_inactive(&active_keys, "mihomo 未运行");
-            return;
-        }
-
-        let Some((controller_port, controller_secret)) = state.runner.controller_access() else {
-            self.mark_inactive(&active_keys, "mihomo 未运行");
-            return;
-        };
 
         let payload = match fetch_connections_payload(client, controller_port, &controller_secret) {
             Ok(payload) => payload,
             Err(_) => {
                 self.mark_fetch_error(&active_keys, "连接数据获取失败，等待下一次采样");
+                state.port_traffic.reset();
                 return;
             }
         };
 
-        self.refresh_cache(&settings_data, &payload, &active_keys);
+        let _ = state.port_traffic.sample(settings_data, &payload, true);
+        self.refresh_cache(settings_data, &payload, &active_keys);
     }
 
     fn mark_inactive(&self, active_keys: &BTreeSet<String>, message: &str) {
@@ -1036,5 +1127,31 @@ mod tests {
         assert_eq!(snapshot.download_speed, 0);
         assert!(snapshot.connections.is_empty());
         assert_eq!(snapshot.message, "连接数据获取失败，等待下一次采样");
+    }
+
+    #[test]
+    fn port_sampler_keeps_latest_report_and_clears_it_when_stopped() {
+        let sampler = PortTrafficSampler::default();
+        let settings = sample_settings();
+        let payload = json!({ "connections": [] });
+
+        assert!(sampler.latest().is_none());
+        let report = sampler.sample(&settings, &payload, true);
+        assert!(report.running);
+        let latest = sampler.latest().expect("latest report");
+        assert!(latest.running);
+        assert_eq!(latest.sampled_at, report.sampled_at);
+
+        sampler.sample(&settings, &Value::Null, false);
+        assert!(sampler.latest().is_none());
+    }
+
+    #[test]
+    fn unavailable_port_report_is_not_running() {
+        let report = unavailable_port_traffic_report("mihomo 未运行");
+        assert!(!report.running);
+        assert_eq!(report.message, "mihomo 未运行");
+        assert!(report.ports.is_empty());
+        assert!(report.connections.is_empty());
     }
 }

@@ -235,3 +235,21 @@ export type NodeTrafficPanel = {
   total_records: number;
   history: NodeTrafficHistoryEntry[];
 };
+
+export type CoreUpdateInfo = {
+  current_version: string | null;
+  latest_version: string;
+  has_update: boolean;
+  asset_name: string;
+  asset_size: number;
+  release_url: string;
+  published_at: string | null;
+};
+
+export type CoreUpdateResult = {
+  previous_version: string | null;
+  new_version: string;
+  restarted: boolean;
+  backup_path: string | null;
+  payload: BootstrapPayload;
+};

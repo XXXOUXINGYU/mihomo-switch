@@ -191,14 +191,24 @@ pub(crate) fn build_proxy_value(node: &ProxyNode) -> Value {
             let mut value = raw.clone();
             if let Some(object) = value.as_object_mut() {
                 object.insert("name".into(), Value::String(node.name.clone()));
-                if !object.contains_key("tls")
-                    && matches!(node.node_type.as_str(), "trojan" | "vless")
+                let proxy_type = object
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or(node.node_type.as_str())
+                    .to_ascii_lowercase();
+                if !object.contains_key("tls") && matches!(proxy_type.as_str(), "trojan" | "vless")
                 {
                     object.insert("tls".into(), Value::Bool(true));
                 }
-                if let Some(sni) = object.remove("sni") {
-                    if !object.contains_key("servername") {
-                        object.insert("servername".into(), sni);
+                // Only VMess/VLESS call this field `servername`. AnyTLS (and
+                // Trojan/Hysteria/TUIC) expect `sni`; renaming it silently
+                // makes mihomo fall back to the server host as SNI, which
+                // breaks AnyTLS nodes whose SNI is a camouflage domain.
+                if matches!(proxy_type.as_str(), "vless" | "vmess") {
+                    if let Some(sni) = object.remove("sni") {
+                        if !object.contains_key("servername") {
+                            object.insert("servername".into(), sni);
+                        }
                     }
                 }
             }
@@ -568,5 +578,87 @@ mod tests {
 
         env::remove_var("MIHOMO_MANAGER_HOME");
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn build_proxy_value_keeps_sni_for_anytls() {
+        let node = ProxyNode {
+            name: "🇺🇸 美国-01".to_string(),
+            node_type: "anytls".to_string(),
+            server: "anytg.example.com".to_string(),
+            port: 64717,
+            uuid: "test-password".to_string(),
+            raw: Some(serde_json::json!({
+                "name": "🇺🇸 美国-01",
+                "type": "anytls",
+                "server": "anytg.example.com",
+                "port": 64717,
+                "password": "test-password",
+                "sni": "pds-sync.aliyundrive.com",
+                "skip-cert-verify": true,
+                "udp": true
+            })),
+            ..ProxyNode::default()
+        };
+
+        let value = build_proxy_value(&node);
+
+        assert_eq!(value["type"], "anytls");
+        assert_eq!(value["password"], "test-password");
+        assert_eq!(value["sni"], "pds-sync.aliyundrive.com");
+        assert!(value.get("servername").is_none());
+        assert_eq!(value["skip-cert-verify"], true);
+    }
+
+    #[test]
+    fn build_proxy_value_maps_sni_to_servername_for_vless_and_vmess() {
+        for proxy_type in ["vless", "vmess"] {
+            let node = ProxyNode {
+                name: "test".to_string(),
+                node_type: proxy_type.to_string(),
+                server: "example.com".to_string(),
+                port: 443,
+                uuid: "test-id".to_string(),
+                raw: Some(serde_json::json!({
+                    "name": "test",
+                    "type": proxy_type,
+                    "server": "example.com",
+                    "port": 443,
+                    "uuid": "test-id",
+                    "sni": "cdn.example.com"
+                })),
+                ..ProxyNode::default()
+            };
+
+            let value = build_proxy_value(&node);
+
+            assert_eq!(value["servername"], "cdn.example.com", "{proxy_type}");
+            assert!(value.get("sni").is_none(), "{proxy_type}");
+        }
+    }
+
+    #[test]
+    fn build_proxy_value_keeps_sni_for_trojan() {
+        let node = ProxyNode {
+            name: "test".to_string(),
+            node_type: "trojan".to_string(),
+            server: "example.com".to_string(),
+            port: 443,
+            uuid: "test-password".to_string(),
+            raw: Some(serde_json::json!({
+                "name": "test",
+                "type": "trojan",
+                "server": "example.com",
+                "port": 443,
+                "password": "test-password",
+                "sni": "cdn.example.com"
+            })),
+            ..ProxyNode::default()
+        };
+
+        let value = build_proxy_value(&node);
+
+        assert_eq!(value["sni"], "cdn.example.com");
+        assert!(value.get("servername").is_none());
     }
 }

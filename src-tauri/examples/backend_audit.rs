@@ -1,7 +1,11 @@
+#![allow(dead_code)]
+
 #[path = "../src/commands.rs"]
 mod commands;
 #[path = "../src/config.rs"]
 mod config;
+#[path = "../src/core_update.rs"]
+mod core_update;
 #[path = "../src/latency.rs"]
 mod latency;
 #[path = "../src/logging.rs"]

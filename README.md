@@ -4,7 +4,7 @@ A desktop client for the [mihomo](https://github.com/MetaCubeX/mihomo) (Clash.Me
 
 Unlike conventional Clash GUIs that expose a single proxy port and switch the active node, **Mihomo Switch runs a pool of fixed local ports in parallel**. Each port slot is bound to a chosen node, and every bound port is live at the same time — useful for traffic splitting, multi-account workflows, and automation that needs several independent proxy chains at once.
 
-> Status: v0.6.0 — Windows-first, actively used as a personal tool.
+> Status: v0.7.0 — Windows-first, actively used as a personal tool.
 
 ---
 

@@ -59,3 +59,25 @@
   font-size: 0.8846rem;
   color: var(--danger);
 }
+
+.updateBox {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7692rem;
+  padding-top: 1.0769rem;
+  border-top: 0.0769rem solid var(--line);
+}
+
+.updateRow {
+  display: flex;
+  align-items: center;
+  gap: 0.7692rem;
+  flex-wrap: wrap;
+}
+
+.updateHint {
+  flex: 1;
+  font-size: 0.8846rem;
+  line-height: 1.5;
+  color: var(--text-muted);
+}

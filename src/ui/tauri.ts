@@ -4,6 +4,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import type {
   BootstrapPayload,
+  CoreUpdateInfo,
+  CoreUpdateResult,
   LatencyResult,
   LogEntry,
   NodeTrafficPanel,
@@ -88,6 +90,12 @@ export const saveSubconverter = (url: string) =>
 
 export const saveProxySettings = (enabled: boolean, url: string, mihomoPath: string) =>
   invoke<BootstrapPayload>("save_proxy_settings", { enabled, url, mihomoPath });
+
+export const getCoreVersion = () => invoke<string | null>("core_version");
+
+export const checkCoreUpdate = () => invoke<CoreUpdateInfo>("check_core_update");
+
+export const updateCore = () => invoke<CoreUpdateResult>("update_core");
 
 export const startMihomo = () => invoke<BootstrapPayload>("start_mihomo");
 

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import type { AppData } from "../hooks/useAppData";
+import type { CoreUpdateInfo } from "../types";
 import common from "./common.module.css";
 import styles from "./SettingsPage.module.css";
 
@@ -20,6 +21,11 @@ function localProxyError(enabled: boolean, value: string) {
   }
 }
 
+function formatBytes(bytes: number) {
+  if (!bytes) return "";
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
 export function SettingsPage({ app }: Props) {
   const settings = app.payload?.settings;
   const runtime = app.payload?.runtime;
@@ -27,6 +33,10 @@ export function SettingsPage({ app }: Props) {
   const [enabled, setEnabled] = useState(false);
   const [url, setUrl] = useState("");
   const [mihomoPath, setMihomoPath] = useState("");
+  const [coreVersion, setCoreVersion] = useState<string | null>(null);
+  const [coreUpdate, setCoreUpdate] = useState<CoreUpdateInfo | null>(null);
+  const [checkingCore, setCheckingCore] = useState(false);
+  const [updatingCore, setUpdatingCore] = useState(false);
 
   useEffect(() => {
     if (!settings) return;
@@ -34,6 +44,54 @@ export function SettingsPage({ app }: Props) {
     setUrl(settings.local_proxy_url);
     setMihomoPath(settings.mihomo_path);
   }, [settings?.local_proxy_enabled, settings?.local_proxy_url, settings?.mihomo_path]);
+
+  useEffect(() => {
+    let active = true;
+    setCoreUpdate(null);
+    void app.loadCoreVersion().then((version) => {
+      if (active) {
+        setCoreVersion(version);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [app.loadCoreVersion, runtime?.mihomo_path, runtime?.mihomo_exists]);
+
+  const handleCheckCoreUpdate = async () => {
+    setCheckingCore(true);
+    try {
+      const info = await app.checkCoreUpdate();
+      if (info) {
+        setCoreUpdate(info);
+        setCoreVersion(info.current_version);
+      }
+    } finally {
+      setCheckingCore(false);
+    }
+  };
+
+  const handleUpdateCore = async () => {
+    setUpdatingCore(true);
+    try {
+      const result = await app.updateCore();
+      if (result) {
+        setCoreVersion(result.new_version);
+        setCoreUpdate((current) =>
+          current
+            ? {
+                ...current,
+                current_version: result.new_version,
+                latest_version: result.new_version,
+                has_update: false,
+              }
+            : current,
+        );
+      }
+    } finally {
+      setUpdatingCore(false);
+    }
+  };
 
   const proxyError = localProxyError(enabled, url);
   const proxyHintId = "local-proxy-hint";
@@ -63,6 +121,48 @@ export function SettingsPage({ app }: Props) {
                 {runtime?.mihomo_exists ? "已检测到内核可执行文件。" : "未检测到内核，请下载 mihomo 并填写完整路径。"}
               </span>
             </label>
+
+            <div className={styles.updateBox}>
+              <div className={styles.updateRow}>
+                <span className={styles.pathLabel}>当前版本</span>
+                <span className="mono">{coreVersion ? `v${coreVersion}` : "未检测到"}</span>
+                <button
+                  type="button"
+                  className="btn btnSm btnGhost"
+                  disabled={checkingCore || updatingCore || app.busy}
+                  onClick={() => void handleCheckCoreUpdate()}
+                >
+                  {checkingCore ? "检查中…" : "检查更新"}
+                </button>
+              </div>
+              {coreUpdate ? (
+                <div className={styles.updateRow}>
+                  <span className={styles.updateHint} role="status">
+                    {coreUpdate.has_update
+                      ? `发现新版本 v${coreUpdate.latest_version}（${formatBytes(coreUpdate.asset_size)}）`
+                      : `已是最新版本 v${coreUpdate.latest_version}`}
+                  </span>
+                  {coreUpdate.has_update ? (
+                    <button
+                      type="button"
+                      className="btn btnSm btnPrimary"
+                      disabled={checkingCore || updatingCore || app.busy}
+                      onClick={() => void handleUpdateCore()}
+                    >
+                      {updatingCore ? "正在更新…" : "一键更新"}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              {updatingCore ? (
+                <span className={styles.updateHint} role="status">
+                  正在下载并替换内核；核心运行时会暂时停止，更新完成后自动重启。
+                </span>
+              ) : null}
+              <span className={styles.updateHint}>
+                检查更新和下载会遵循下方已启用的客户端本地代理设置。
+              </span>
+            </div>
           </section>
 
           <section className={styles.card}>

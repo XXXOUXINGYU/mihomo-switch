@@ -1,5 +1,8 @@
+#![cfg_attr(test, allow(dead_code))]
+
 mod commands;
 mod config;
+mod core_update;
 mod latency;
 mod logging;
 mod models;
@@ -63,7 +66,9 @@ pub fn run() {
         .manage(ExitGuard::default())
         .setup(|app| {
             match runtime_paths::install_bundled_mihomo(app.handle()) {
-                Ok(Some(path)) => log::info!("installed bundled mihomo: {}", path.display()),
+                Ok(Some(path)) => {
+                    log::info!("installed or updated bundled mihomo: {}", path.display())
+                }
                 Ok(None) => {}
                 Err(error) => log::warn!("failed to install bundled mihomo: {error}"),
             }
@@ -153,6 +158,9 @@ pub fn run() {
             commands::port_traffic,
             commands::save_subconverter,
             commands::save_proxy_settings,
+            commands::core_version,
+            commands::check_core_update,
+            commands::update_core,
             commands::start_mihomo,
             commands::stop_mihomo,
             commands::cancel_latency,

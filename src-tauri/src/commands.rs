@@ -1,15 +1,15 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 use anyhow::Result;
 use tauri::{AppHandle, Runtime, State};
 
 use crate::{
-    config, latency,
+    config, core_update, latency,
     logging::emit_log,
     models::{
-        AppSettings, BootstrapPayload, LatencyResult, NodeTrafficPanel, NodeTrafficSnapshot,
-        PortSlotBatchBindingInput, PortSlotBindingInput, PortSlotInput, PortTrafficReport,
-        PortValidation, RuntimeSnapshot, UpsertSubscriptionInput,
+        AppSettings, BootstrapPayload, CoreUpdateInfo, CoreUpdateResult, LatencyResult,
+        NodeTrafficPanel, NodeTrafficSnapshot, PortSlotBatchBindingInput, PortSlotBindingInput,
+        PortSlotInput, PortTrafficReport, PortValidation, RuntimeSnapshot, UpsertSubscriptionInput,
     },
     parser, runtime_paths,
     settings::{self, find_subscription, find_subscription_mut},
@@ -518,6 +518,10 @@ pub(crate) fn save_selection_impl<R: Runtime>(
         Some(&previous_ports),
         state.runner.is_running(),
     );
+    // Settings saved by older app versions may still use the legacy
+    // subscription selection instead of port slots. Migrate before persisting
+    // so the generated pool config reflects the new selection immediately.
+    settings::ensure_port_slots(&mut settings_data);
     if let Some(target) = find_subscription(&settings_data, &sub_id) {
         if target.port_assignments != requested_ports {
             if let Some(app) = app {
@@ -928,22 +932,150 @@ pub(crate) fn reorder_port_slots_impl<R: Runtime>(
     })
 }
 
-pub(crate) fn port_traffic_impl(state: &AppState) -> Result<PortTrafficReport, String> {
+pub(crate) fn core_version_impl() -> Result<Option<String>, String> {
     let settings_data = settings::load_settings().map_err(|error| error.to_string())?;
+    let path = runtime_paths::resolve_mihomo_path(&settings_data.mihomo_path);
+    Ok(runtime_paths::run_mihomo_version(&path))
+}
+
+fn core_update_info(
+    current_version: Option<String>,
+    release: &core_update::ReleaseInfo,
+) -> CoreUpdateInfo {
+    let current_tuple = current_version
+        .as_deref()
+        .and_then(runtime_paths::version_tuple);
+    let latest_tuple = runtime_paths::version_tuple(&release.version);
+    let has_update = match (current_tuple, latest_tuple) {
+        (Some(current), Some(latest)) => latest > current,
+        _ => true,
+    };
+    CoreUpdateInfo {
+        current_version,
+        latest_version: release.version.clone(),
+        has_update,
+        asset_name: release.asset_name.clone(),
+        asset_size: release.asset_size,
+        release_url: release.release_url.clone(),
+        published_at: release.published_at.clone(),
+    }
+}
+
+pub(crate) async fn check_core_update_impl() -> Result<CoreUpdateInfo, String> {
+    let settings_data = settings::load_settings().map_err(|error| error.to_string())?;
+    let path = runtime_paths::resolve_mihomo_path(&settings_data.mihomo_path);
+    let current_version = runtime_paths::run_mihomo_version(&path);
+    let release = core_update::fetch_latest_release(&settings_data)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(core_update_info(current_version, &release))
+}
+
+fn apply_core_update(
+    app: &AppHandle,
+    state: &AppState,
+    staged_exe: &Path,
+    new_version: &str,
+) -> Result<CoreUpdateResult, String> {
+    let _settings_operation = state.settings_guard();
+    let settings_data = settings::load_settings().map_err(|error| error.to_string())?;
+    let target = runtime_paths::resolve_mihomo_path(&settings_data.mihomo_path);
+    let previous_version = runtime_paths::run_mihomo_version(&target);
+    let backup = runtime_paths::binary_backup_path(&target);
+    let backup_path = target.exists().then(|| backup.display().to_string());
+    let was_running = state.runner.is_running();
+
+    if was_running {
+        state
+            .runner
+            .stop(app)
+            .map_err(|error| format!("停止 mihomo 失败：{error}"))?;
+        state.port_traffic.reset();
+    }
+
+    if let Err(error) = runtime_paths::replace_binary_with_backup(staged_exe, &target, &backup) {
+        let mut message = format!("替换内核失败：{error}");
+        if was_running {
+            if let Err(restart_error) = state.runner.start(app, &settings_data) {
+                message.push_str(&format!("；旧内核重新启动失败：{restart_error}"));
+            }
+        }
+        return Err(message);
+    }
+
+    let mut restarted = false;
+    if was_running {
+        match state.runner.start(app, &settings_data) {
+            Ok(()) => {
+                restarted = true;
+                state.port_traffic.reset();
+            }
+            Err(start_error) => {
+                let rollback_ok = runtime_paths::restore_binary_backup(&target, &backup).is_ok();
+                let restart_result = state.runner.start(app, &settings_data);
+                let detail = match (rollback_ok, restart_result) {
+                    (true, Ok(())) => "已恢复旧内核并重新启动".to_string(),
+                    (true, Err(error)) => format!("已恢复旧内核，但重新启动失败：{error}"),
+                    (false, _) => "恢复旧内核失败，请手动使用备份文件".to_string(),
+                };
+                return Err(format!("新内核启动失败：{start_error}；{detail}"));
+            }
+        }
+    }
+
+    let payload = bootstrap_payload(state).map_err(|error| error.to_string())?;
+    emit_log(app, "info", format!("mihomo 内核已更新至 v{new_version}"));
+    Ok(CoreUpdateResult {
+        previous_version,
+        new_version: new_version.to_string(),
+        restarted,
+        backup_path,
+        payload,
+    })
+}
+
+pub(crate) async fn update_core_impl(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<CoreUpdateResult, String> {
+    let settings_data = settings::load_settings().map_err(|error| error.to_string())?;
+    let release = core_update::fetch_latest_release(&settings_data)
+        .await
+        .map_err(|error| error.to_string())?;
+    let target = runtime_paths::resolve_mihomo_path(&settings_data.mihomo_path);
+    let current_version = runtime_paths::run_mihomo_version(&target);
+    if current_version.as_deref() == Some(release.version.as_str()) {
+        let payload = bootstrap_payload(state).map_err(|error| error.to_string())?;
+        return Ok(CoreUpdateResult {
+            previous_version: current_version,
+            new_version: release.version,
+            restarted: false,
+            backup_path: None,
+            payload,
+        });
+    }
+
+    let prepared = core_update::prepare_update(&settings_data, &release)
+        .await
+        .map_err(|error| error.to_string())?;
+    apply_core_update(app, state, prepared.exe_path(), &release.version)
+}
+
+pub(crate) fn port_traffic_impl(state: &AppState) -> Result<PortTrafficReport, String> {
     if !state.runner.is_running() {
-        return Ok(state.port_traffic.sample(
-            &settings_data,
-            &serde_json::Value::Null,
-            false,
-        ));
+        return Ok(traffic::unavailable_port_traffic_report("mihomo 未运行"));
+    }
+    if let Some(report) = state.port_traffic.latest() {
+        if report.running {
+            return Ok(report);
+        }
     }
     let Some((controller_port, controller_secret)) = state.runner.controller_access() else {
-        return Ok(state.port_traffic.sample(
-            &settings_data,
-            &serde_json::Value::Null,
-            false,
-        ));
+        return Ok(traffic::unavailable_port_traffic_report("mihomo 未运行"));
     };
+    // The background sampler normally fills this cache; this fallback only
+    // runs during the short window right after the core has started.
+    let settings_data = settings::load_settings().map_err(|error| error.to_string())?;
     let payload = traffic::fetch_port_traffic_payload(controller_port, &controller_secret)
         .map_err(|error| format!("连接数据获取失败，等待下一次采样：{error}"))?;
     Ok(state.port_traffic.sample(&settings_data, &payload, true))
@@ -1171,6 +1303,24 @@ pub fn save_node_remark(
 }
 
 #[tauri::command]
+pub fn core_version() -> Result<Option<String>, String> {
+    core_version_impl()
+}
+
+#[tauri::command]
+pub async fn check_core_update() -> Result<CoreUpdateInfo, String> {
+    check_core_update_impl().await
+}
+
+#[tauri::command]
+pub async fn update_core(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CoreUpdateResult, String> {
+    update_core_impl(&app, &state).await
+}
+
+#[tauri::command]
 pub fn start_mihomo(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1274,6 +1424,9 @@ mod tests {
             port,
             uuid: "secret".to_string(),
             tls: matches!(node_type, "trojan" | "vless" | "vmess"),
+            // `network` is omitted when empty and deserializes back as "tcp";
+            // keep the helper serialization-stable so binding fingerprints match.
+            network: "tcp".to_string(),
             ..ProxyNode::default()
         }
     }

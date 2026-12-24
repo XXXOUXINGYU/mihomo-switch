@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 #[path = "../src/logging.rs"]
 mod logging;
 #[path = "../src/models.rs"]

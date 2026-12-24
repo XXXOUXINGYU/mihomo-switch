@@ -254,6 +254,26 @@ pub struct BootstrapPayload {
     pub migration: Option<MigrationReport>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CoreUpdateInfo {
+    pub current_version: Option<String>,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub asset_name: String,
+    pub asset_size: u64,
+    pub release_url: String,
+    pub published_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CoreUpdateResult {
+    pub previous_version: Option<String>,
+    pub new_version: String,
+    pub restarted: bool,
+    pub backup_path: Option<String>,
+    pub payload: BootstrapPayload,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpsertSubscriptionInput {
     pub name: String,

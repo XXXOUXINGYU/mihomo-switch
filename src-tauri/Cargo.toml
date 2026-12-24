@@ -1,6 +1,6 @@
 [package]
 name = "mihomo_switch"
-version = "0.6.0"
+version = "0.7.0"
 description = "Product-grade Mihomo desktop client"
 authors = ["Codex + User"]
 license = "MIT"
@@ -40,6 +40,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 url = "2.5"
 urlencoding = "2.1"
 uuid = { version = "1", features = ["v4", "serde"] }
+zip = { version = "2.2.2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

@@ -4,12 +4,14 @@ import {
   bindPortSlot,
   bindPortSlotsBatch,
   bootstrap,
+  checkCoreUpdate as requestCheckCoreUpdate,
   clearPortSlotBinding,
   createPortSlot,
   createSubscription,
   deletePortSlot,
   deleteSubscription,
   getPortTraffic,
+  getCoreVersion as requestGetCoreVersion,
   importSubscription,
   listenLogs,
   reorderPortSlots,
@@ -19,6 +21,7 @@ import {
   stopMihomo,
   cancelLatency,
   testLatency,
+  updateCore as requestUpdateCore,
   updatePortSlot,
   updateSubscription,
   validatePort,
@@ -26,6 +29,8 @@ import {
 import type {
   AppSettings,
   BootstrapPayload,
+  CoreUpdateInfo,
+  CoreUpdateResult,
   LogEntry,
   PortSlotBindingInput,
   PortSlotInput,
@@ -226,6 +231,7 @@ export function useAppData() {
     let inFlight = false;
     const tick = async () => {
       if (inFlight) return;
+      if (typeof document !== "undefined" && document.hidden) return;
       inFlight = true;
       try {
         const report = await getPortTraffic();
@@ -598,6 +604,71 @@ export function useAppData() {
     [browserPreview, applyPreview, run, pushToast],
   );
 
+  const loadCoreVersion = useCallback(async (): Promise<string | null> => {
+    if (browserPreview) {
+      return "1.19.24";
+    }
+    try {
+      return await requestGetCoreVersion();
+    } catch (error) {
+      appendLog("error", errorMessage(error));
+      return null;
+    }
+  }, [browserPreview, appendLog]);
+
+  const checkCoreUpdate = useCallback(async (): Promise<CoreUpdateInfo | null> => {
+    if (browserPreview) {
+      return {
+        current_version: "1.19.24",
+        latest_version: "1.19.35",
+        has_update: true,
+        asset_name: "mihomo-windows-amd64-v1.19.35.zip",
+        asset_size: 22403183,
+        release_url: "https://github.com/MetaCubeX/mihomo/releases/latest",
+        published_at: null,
+      };
+    }
+    try {
+      return await requestCheckCoreUpdate();
+    } catch (error) {
+      const message = errorMessage(error);
+      appendLog("error", message);
+      pushToast("error", `检查内核更新失败：${message}`);
+      return null;
+    }
+  }, [browserPreview, appendLog, pushToast]);
+
+  const updateCore = useCallback(async (): Promise<CoreUpdateResult | null> => {
+    if (browserPreview) {
+      pushToast("info", "浏览器预览模式不执行内核更新");
+      return null;
+    }
+    if (mutationInFlight.current) {
+      return null;
+    }
+    mutationInFlight.current = true;
+    setBusy(true);
+    try {
+      const result = await requestUpdateCore();
+      applyBackend(result.payload);
+      pushToast(
+        "success",
+        result.restarted
+          ? `内核已更新至 v${result.new_version}，已重启核心`
+          : `内核已更新至 v${result.new_version}`,
+      );
+      return result;
+    } catch (error) {
+      const message = errorMessage(error);
+      appendLog("error", message);
+      pushToast("error", `更新内核失败：${message}`);
+      return null;
+    } finally {
+      mutationInFlight.current = false;
+      setBusy(false);
+    }
+  }, [browserPreview, applyBackend, appendLog, pushToast]);
+
   const addSubscription = useCallback(
     async (input: UpsertSubscriptionInput) => {
       if (browserPreview) {
@@ -886,6 +957,9 @@ export function useAppData() {
     startCore,
     stopCore,
     saveProxy,
+    loadCoreVersion,
+    checkCoreUpdate,
+    updateCore,
     addSubscription,
     editSubscription,
     removeSubscription,
