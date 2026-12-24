@@ -115,7 +115,7 @@ try {
   $checksumTargets = @(
     (Join-Path $releaseDir 'mihomo_switch.exe'),
     $finalInstaller.FullName,
-    (Join-Path $releaseDir 'mihomo.exe')
+    (Join-Path $projectRoot 'mihomo.exe')
   )
   $checksumLines = foreach ($target in $checksumTargets) {
     if (-not (Test-Path -LiteralPath $target)) {
